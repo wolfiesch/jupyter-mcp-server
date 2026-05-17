@@ -36,6 +36,13 @@ Compatible with any Jupyter deployment (local, JupyterHub, ...) and with [Datala
 
 For comprehensive setup instructions—including `Streamable HTTP` transport and advanced configuration—check out [our documentation](https://jupyter-mcp-server.datalayer.tech/). Or, get started quickly with `JupyterLab` and `stdio` transport here below.
 
+> [!IMPORTANT]
+>
+> `stdio` is the default and safest transport. If you run `streamable-http`, the
+> server binds to `127.0.0.1` by default. Binding to `0.0.0.0` or another remote
+> address requires a server token and a concrete HTTP Host allow-list because MCP
+> tools can execute notebook code.
+
 ### 1. Set Up Your Environment
 
 ```bash

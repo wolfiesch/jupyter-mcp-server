@@ -38,8 +38,33 @@ Options:
                                   provider should accept anonymous requests.
   --port INTEGER                  The port to use for the Streamable HTTP
                                   transport. Ignored for stdio transport.
+  --host TEXT                     The host to bind for Streamable HTTP
+                                  transport. Defaults to '127.0.0.1'.
+  --server-token TEXT             Bearer/API token required for protected HTTP
+                                  MCP requests.
+  --allowed-hosts TEXT            Comma-separated HTTP Host allow-list.
+                                  Required for non-loopback HTTP binds.
+  --allow-origin TEXT             Comma-separated CORS origins allowed to call
+                                  the HTTP MCP server.
   --help                          Show this message and exit.
 ```
+
+## HTTP Security Defaults
+
+The default transport is `stdio`, and `streamable-http` binds to `127.0.0.1`
+unless you explicitly set `--host`.
+
+The HTTP transport exposes MCP tools that can execute notebook code, so remote
+binds fail closed by default:
+
+- `--host 0.0.0.0` or another non-loopback address requires
+  `--server-token` or `JUPYTER_MCP_SERVER_TOKEN`.
+- Remote binds also require `--allowed-hosts` or `JUPYTER_MCP_ALLOWED_HOSTS`.
+  Use concrete hostnames or IP addresses, not wildcards.
+- CORS is opt-in. Browser origins must be listed with `--allow-origin` or
+  `JUPYTER_MCP_ALLOWED_ORIGINS`.
+- Protected HTTP requests accept either `Authorization: Bearer <token>` or
+  `X-API-Key: <token>`.
 
 ## Start and Connect
 
@@ -50,7 +75,23 @@ jupyter-mcp-server start \
   --transport streamable-http \
   --runtime-token MY_TOKEN \
   --document-url http://localhost:8888 \
-  --runtnime-url http://localhost:8888 \
+  --runtime-url http://localhost:8888 \
+  --start-new-runtime false
+```
+
+For a remote HTTP deployment, bind explicitly and provide an allow-list and
+token.
+
+```bash
+jupyter-mcp-server start \
+  --transport streamable-http \
+  --host 0.0.0.0 \
+  --server-token MCP_SERVER_TOKEN \
+  --allowed-hosts mcp.example.com \
+  --allow-origin https://app.example.com \
+  --runtime-token MY_TOKEN \
+  --document-url http://localhost:8888 \
+  --runtime-url http://localhost:8888 \
   --start-new-runtime false
 ```
 
@@ -71,5 +112,6 @@ jupyter-mcp-server connect \
   --runtime-url <url> \
   --runtime-id <runtime-id> \
   --runtime-token <token> \
+  --server-token <mcp-server-token> \
   --jupyter-mcp-server-url http://localhost:4040
 ```

@@ -3,10 +3,13 @@
 # BSD 3-Clause License
 
 import asyncio
+import hmac
+import ipaddress
+import json
 import logging
 import time
-from typing import Union
 from concurrent.futures import ThreadPoolExecutor
+from typing import Union
 
 import click
 import httpx
@@ -19,12 +22,12 @@ from jupyter_nbmodel_client import (
 )
 from mcp.server import FastMCP
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from jupyter_mcp_server.models import DocumentRuntime
 from jupyter_mcp_server.utils import extract_output, safe_extract_outputs
-
 
 ###############################################################################
 
@@ -47,47 +50,230 @@ DOCUMENT_URL: str = "http://localhost:8888"
 DOCUMENT_ID: str = "notebook.ipynb"
 DOCUMENT_TOKEN: str | None = None
 
+DEFAULT_HTTP_HOST = "127.0.0.1"
+DEFAULT_ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1")
+TOKEN_EXEMPT_PATHS = frozenset({"/api/healthz"})
+
 
 ###############################################################################
 
 
-class FastMCPWithCORS(FastMCP):
+def _split_csv(value: str | tuple[str, ...] | None) -> tuple[str, ...]:
+    if not value:
+        return ()
+    values = value if isinstance(value, tuple) else (value,)
+    return tuple(
+        item.strip()
+        for entry in values
+        for item in entry.split(",")
+        if item.strip()
+    )
+
+
+def _strip_host_port(host: str) -> str:
+    host = host.strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        if end != -1:
+            return host[1:end]
+    if host.count(":") == 1:
+        return host.rsplit(":", 1)[0]
+    return host
+
+
+def _is_loopback_host(host: str) -> bool:
+    host = _strip_host_port(host)
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_wildcard_or_unspecified_host(host: str) -> bool:
+    host = _strip_host_port(host)
+    return host in {"0.0.0.0", "::", ""}  # noqa: S104
+
+
+def _auth_headers(server_token: str | None) -> dict[str, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if server_token:
+        headers["Authorization"] = f"Bearer {server_token}"
+    return headers
+
+
+def _configure_http_transport_security(
+    *,
+    host: str,
+    server_token: str | None,
+    allowed_hosts: str,
+    allowed_origins: str,
+) -> None:
+    configured_allowed_hosts = _split_csv(allowed_hosts)
+    configured_allowed_origins = _split_csv(allowed_origins)
+
+    if any(host in {"*", "0.0.0.0", "::"} for host in configured_allowed_hosts):  # noqa: S104
+        raise click.ClickException(
+            "--allowed-hosts must list concrete hostnames or IP addresses, not wildcards."
+        )
+
+    if not (_is_loopback_host(host) and not _is_wildcard_or_unspecified_host(host)):
+        if not server_token:
+            raise click.ClickException(
+                "Remote HTTP binds require --server-token or JUPYTER_MCP_SERVER_TOKEN."
+            )
+        if not configured_allowed_hosts:
+            raise click.ClickException(
+                "Remote HTTP binds require --allowed-hosts or JUPYTER_MCP_ALLOWED_HOSTS."
+            )
+
+    if not configured_allowed_hosts:
+        configured_allowed_hosts = DEFAULT_ALLOWED_HOSTS
+
+    mcp.configure_http_security(
+        allowed_hosts=tuple(_strip_host_port(host) for host in configured_allowed_hosts),
+        allowed_origins=configured_allowed_origins,
+        server_token=server_token,
+    )
+
+
+async def _send_json_response(send: Send, status_code: int, body: dict[str, str]) -> None:
+    payload = json.dumps(body).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": payload})
+
+
+class HTTPTransportSecurityMiddleware:
+    """Restrict HTTP MCP access by Host header and optional bearer/API token."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        allowed_hosts: tuple[str, ...],
+        server_token: str | None,
+    ):
+        self.app = app
+        self.allowed_hosts = {
+            _strip_host_port(host)
+            for host in allowed_hosts
+            if host and host.strip()
+        }
+        self.server_token = server_token
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in scope.get("headers", [])
+        }
+
+        host = _strip_host_port(headers.get("host", ""))
+        if not host:
+            await _send_json_response(send, 400, {"error": "Missing Host header."})
+            return
+
+        if self.allowed_hosts and host not in self.allowed_hosts:
+            await _send_json_response(send, 403, {"error": "Host is not allowed."})
+            return
+
+        method = scope.get("method", "")
+        path = scope.get("path", "")
+        if self.server_token and method != "OPTIONS" and path not in TOKEN_EXEMPT_PATHS:
+            authorization = headers.get("authorization", "")
+            api_key = headers.get("x-api-key", "")
+            bearer_token = ""
+            if authorization.lower().startswith("bearer "):
+                bearer_token = authorization[7:].strip()
+
+            if not (
+                hmac.compare_digest(bearer_token, self.server_token)
+                or hmac.compare_digest(api_key, self.server_token)
+            ):
+                await _send_json_response(send, 401, {"error": "Authentication required."})
+                return
+
+        await self.app(scope, receive, send)
+
+
+###############################################################################
+
+
+class FastMCPWithHTTPHardening(FastMCP):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._allowed_hosts = DEFAULT_ALLOWED_HOSTS
+        self._allowed_origins: tuple[str, ...] = ()
+        self._server_token: str | None = None
+
+    def configure_http_security(
+        self,
+        *,
+        allowed_hosts: tuple[str, ...],
+        allowed_origins: tuple[str, ...],
+        server_token: str | None,
+    ) -> None:
+        self._allowed_hosts = allowed_hosts
+        self._allowed_origins = allowed_origins
+        self._server_token = server_token
+
+    def _secure_app(self, app: Starlette) -> Starlette:
+        app.add_middleware(
+            HTTPTransportSecurityMiddleware,
+            allowed_hosts=self._allowed_hosts,
+            server_token=self._server_token,
+        )
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(self._allowed_origins),
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "accept",
+                "authorization",
+                "content-type",
+                "mcp-protocol-version",
+                "mcp-session-id",
+                "x-api-key",
+            ],
+        )
+        return app
+
     def streamable_http_app(self) -> Starlette:
         """Return StreamableHTTP server app with CORS middleware
         See: https://github.com/modelcontextprotocol/python-sdk/issues/187
         """
         # Get the original Starlette app
         app = super().streamable_http_app()
-        
-        # Add CORS middleware
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],  # In production, should set specific domains
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )        
-        return app
-    
+        return self._secure_app(app)
+
     def sse_app(self, mount_path: str | None = None) -> Starlette:
         """Return SSE server app with CORS middleware"""
         # Get the original Starlette app
         app = super().sse_app(mount_path)
-        # Add CORS middleware
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],  # In production, should set specific domains
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )        
-        return app
+        return self._secure_app(app)
 
 
 ###############################################################################
 
 
-mcp = FastMCPWithCORS(name="Jupyter MCP Server", json_response=False, stateless_http=True)
+mcp = FastMCPWithHTTPHardening(name="Jupyter MCP Server", json_response=False, stateless_http=True)
 
 kernel = None
 
@@ -1008,8 +1194,16 @@ def server():
     default="http://localhost:4040",
     help="The URL of the Jupyter MCP Server to connect to. Defaults to 'http://localhost:4040'.",
 )
+@click.option(
+    "--server-token",
+    envvar="JUPYTER_MCP_SERVER_TOKEN",
+    type=click.STRING,
+    default=None,
+    help="Bearer/API token for authenticating to a protected HTTP MCP server.",
+)
 def connect_command(
     jupyter_mcp_server_url: str,
+    server_token: str | None,
     runtime_url: str,
     runtime_id: str,
     runtime_token: str,
@@ -1049,10 +1243,7 @@ def connect_command(
 
     r = httpx.put(
         f"{jupyter_mcp_server_url}/api/connect",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
+        headers=_auth_headers(server_token),
         content=document_runtime.model_dump_json(),
     )
     r.raise_for_status()
@@ -1066,9 +1257,17 @@ def connect_command(
     default="http://localhost:4040",
     help="The URL of the Jupyter MCP Server to stop. Defaults to 'http://localhost:4040'.",
 )
-def stop_command(jupyter_mcp_server_url: str):
+@click.option(
+    "--server-token",
+    envvar="JUPYTER_MCP_SERVER_TOKEN",
+    type=click.STRING,
+    default=None,
+    help="Bearer/API token for authenticating to a protected HTTP MCP server.",
+)
+def stop_command(jupyter_mcp_server_url: str, server_token: str | None):
     r = httpx.delete(
         f"{jupyter_mcp_server_url}/api/stop",
+        headers=_auth_headers(server_token),
     )
     r.raise_for_status()
 
@@ -1144,6 +1343,35 @@ def stop_command(jupyter_mcp_server_url: str):
     default=4040,
     help="The port to use for the Streamable HTTP transport. Ignored for stdio transport.",
 )
+@click.option(
+    "--host",
+    envvar="HOST",
+    type=click.STRING,
+    default=DEFAULT_HTTP_HOST,
+    help="The host to bind for Streamable HTTP transport. Defaults to '127.0.0.1'.",
+)
+@click.option(
+    "--server-token",
+    envvar="JUPYTER_MCP_SERVER_TOKEN",
+    type=click.STRING,
+    default=None,
+    help="Bearer/API token required for protected HTTP MCP requests.",
+)
+@click.option(
+    "--allowed-hosts",
+    envvar="JUPYTER_MCP_ALLOWED_HOSTS",
+    type=click.STRING,
+    default="",
+    help="Comma-separated HTTP Host allow-list. Required for non-loopback HTTP binds.",
+)
+@click.option(
+    "--allow-origin",
+    "allowed_origins",
+    envvar="JUPYTER_MCP_ALLOWED_ORIGINS",
+    type=click.STRING,
+    default="",
+    help="Comma-separated CORS origins allowed to call the HTTP MCP server.",
+)
 def start_command(
     transport: str,
     start_new_runtime: bool,
@@ -1154,6 +1382,10 @@ def start_command(
     document_id: str,
     document_token: str,
     port: int,
+    host: str,
+    server_token: str | None,
+    allowed_hosts: str,
+    allowed_origins: str,
     provider: str,
 ):
     """Start the Jupyter MCP server with a transport."""
@@ -1180,6 +1412,14 @@ def start_command(
     global DOCUMENT_TOKEN
     DOCUMENT_TOKEN = document_token
 
+    if transport == "streamable-http":
+        _configure_http_transport_security(
+            host=host,
+            server_token=server_token,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
+        )
+
     if START_NEW_RUNTIME or RUNTIME_ID:
         try:
             __start_kernel()
@@ -1191,7 +1431,7 @@ def start_command(
     if transport == "stdio":
         mcp.run(transport="stdio")
     elif transport == "streamable-http":
-        uvicorn.run(mcp.streamable_http_app, host="0.0.0.0", port=port)  # noqa: S104
+        uvicorn.run(mcp.streamable_http_app, host=host, port=port)
     else:
         raise Exception("Transport should be `stdio` or `streamable-http`.")
 

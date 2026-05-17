@@ -104,7 +104,9 @@ Note that the configuration is dependent on the operating system you are using.
 
 Jupyter MCP Servers also supports streamable HTTP transport, which allows you to connect to the Jupyter MCP Server using a URL.
 
-To start the server, you can either use `python` or `docker`. The server will listen on port `4040`, you can access it via http://localhost:4040.
+To start the server, you can either use `python` or `docker`. The server listens on `127.0.0.1:4040` by default, and you can access it via http://localhost:4040.
+
+If you bind the HTTP server to a remote address, configure a server token and concrete allowed hosts on the server, and configure your MCP client to send the token as `Authorization: Bearer <token>` or `X-API-Key: <token>`.
 
 Use the following configuration for you MCP client to connect to a running MCP Server.
 

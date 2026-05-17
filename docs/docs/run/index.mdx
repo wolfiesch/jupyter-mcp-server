@@ -14,17 +14,23 @@ make jupyterlab
 make start-streamable-http
 ```
 
+The Python command uses `stdio` by default. When you use `streamable-http`, the
+server binds to `127.0.0.1` unless you pass `--host`.
+
 ## Run with Docker
 
 You can also run the Jupyter MCP Server using Docker. Use the following command to start the server on MacOS.
 
 ```bash
 docker run \
-  --network=host \
-  -e DOCUMENT_URL="http://localhost:8888" \
-  -p 4040:4040 \
+  -e DOCUMENT_URL="http://host.docker.internal:8888" \
+  -e JUPYTER_MCP_SERVER_TOKEN="change-me" \
+  -p 127.0.0.1:4040:4040 \
   datalayer/jupyter-mcp-server:latest \
-  --transport streamable-http
+  --transport streamable-http \
+  --host 0.0.0.0 \
+  --server-token change-me \
+  --allowed-hosts localhost,127.0.0.1
 ```
 
 :::note
@@ -39,9 +45,23 @@ Use the following command to start the server on Linux.
 docker run \
   --network=host \
   -e DOCUMENT_URL="http://localhost:8888" \
-  -p 4040:4040 \
+  -e JUPYTER_MCP_SERVER_TOKEN="change-me" \
   datalayer/jupyter-mcp-server:latest \
-  --transport streamable-http
+  --transport streamable-http \
+  --host 127.0.0.1 \
+  --server-token change-me
+```
+
+For a remote HTTP deployment, use a real token, bind explicitly, and restrict
+the HTTP Host header to the public hostname that clients will use.
+
+```bash
+jupyter-mcp-server start \
+  --transport streamable-http \
+  --host 0.0.0.0 \
+  --server-token MCP_SERVER_TOKEN \
+  --allowed-hosts mcp.example.com \
+  --allow-origin https://app.example.com
 ```
 
 ## Run with Smithery
